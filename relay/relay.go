@@ -55,20 +55,27 @@ const maxDatagram = 65535
 // Win/MaxWire are the *starting* shaping parameters; with Calibrate set, the
 // client discovers the real window at runtime and pushes it to the server.
 type Config struct {
-	PSK       []byte
-	Win       sizing.Window
-	MaxWire   int
-	Policy    sizing.Policy
-	Idle      time.Duration  // Server: reap sessions idle this long (0 -> 120s)
-	Calibrate bool           // Client: run self-calibration after handshake
-	Calib     calib.Settings // Client: calibration tuning (MaxWire/Logger filled in if unset)
-	FEC       FECConfig      // forward error correction
-	Measure   bool           // send periodic ACKs so RTT/bandwidth can be estimated
-	CC        bool           // pace application datagrams at the path's rate (implies Measure)
-	Report    time.Duration  // Client: emit a scorecard every interval (0 = off)
-	OnReport  func(string)   // Client: sink for rendered scorecards (default: Logger)
-	Hellos    *Hellos        // Client, under a look: which servers take a browser's hello; shared, or nil for one of its own
-	News      *news.News     // Client: told of everything there is to see of the session: a datagram has come, a path or the session is another, or is silent
+	PortHop        time.Duration       // Client: fixed interval for trying a new session on another UDP port; 0 disables it.
+	PortRange      string              // Client: inclusive FIRST-LAST for PortHop; empty uses the server's ports.
+	PortHopServers map[string]string   // Optional endpoint to exit name allowlist.
+	PortHopLists   map[string][]uint16 // Explicit ordered ports per UDP endpoint.
+	RandomPortHop  bool                // Choose uniformly among eligible ports on each timer tick.
+	MinHopDistance uint16              // Minimum numeric distance from the current session port.
+	OnPortHop      func(string, uint16, uint16)
+	PSK            []byte
+	Win            sizing.Window
+	MaxWire        int
+	Policy         sizing.Policy
+	Idle           time.Duration  // Server: reap sessions idle this long (0 -> 120s)
+	Calibrate      bool           // Client: run self-calibration after handshake
+	Calib          calib.Settings // Client: calibration tuning (MaxWire/Logger filled in if unset)
+	FEC            FECConfig      // forward error correction
+	Measure        bool           // send periodic ACKs so RTT/bandwidth can be estimated
+	CC             bool           // pace application datagrams at the path's rate (implies Measure)
+	Report         time.Duration  // Client: emit a scorecard every interval (0 = off)
+	OnReport       func(string)   // Client: sink for rendered scorecards (default: Logger)
+	Hellos         *Hellos        // Client, under a look: which servers take a browser's hello; shared, or nil for one of its own
+	News           *news.News     // Client: told of everything there is to see of the session: a datagram has come, a path or the session is another, or is silent
 	// OnSession (clients), if set, is told whether a session just made carries
 	// streams: of the first, and of any that differs from the last in that or
 	// in the server it is with.
@@ -2404,6 +2411,9 @@ func (c *Client) Start(ctx context.Context) error {
 	if c.keepalive > 0 {
 		run(func() { c.keepaliveLoop(ctx) })
 	}
+	if c.cfg.PortHop > 0 {
+		run(func() { c.wideLoop(ctx) })
+	}
 	if c.cfg.hop() > 0 {
 		run(func() { c.hopLoop(ctx) })
 	}
@@ -3325,7 +3335,8 @@ type dialed struct {
 
 // dialServer makes a handshake with server idx, on the port and transport it is
 // to be reached by. ask, if it is not nil, says how it is asked.
-func (c *Client) dialServer(idx int, ask *ask) dialed {
+func (c *Client) dialServer(idx int, ask *ask) dialed { return c.dialPort(idx, ask, 0) }
+func (c *Client) dialPort(idx int, ask *ask, port uint16) dialed {
 	server := c.servers[idx]
 	cfg := c.cfg
 	cfg.ask = ask
@@ -3338,6 +3349,8 @@ func (c *Client) dialServer(idx int, ask *ask) dialed {
 	d.underTCP = cfg.Transport == "faketcp"
 	if d.addr = c.dialAddr(server); d.underTCP {
 		d.addr = under
+	} else if port != 0 {
+		d.addr = &net.UDPAddr{IP: server.IP, Zone: server.Zone, Port: int(port)}
 	}
 	_, way := wayOf(d.addr)
 	cfg.door = c.door.Load() && !way && !d.underTCP
@@ -3351,7 +3364,7 @@ func (c *Client) dialServer(idx int, ask *ask) dialed {
 		d.mtu = cfg.mtu
 	}
 	to := []*net.UDPAddr{d.addr}
-	if cfg.Look == "" && cfg.carry == nil && !d.underTCP && !d.door && !way {
+	if port == 0 && cfg.Look == "" && cfg.carry == nil && !d.underTCP && !d.door && !way {
 		to = c.asksAt(server, d.addr)
 	}
 	start := time.Now()
@@ -3371,7 +3384,7 @@ func (c *Client) dialServer(idx int, ask *ask) dialed {
 		}
 		d.addr = at
 		c.dialOn(server, placeAt(at))
-	} else {
+	} else if port == 0 {
 		c.overTCP.Store(!d.underTCP) // transport=auto: the other wire's turn
 		if next := c.dialFailed(server, d.addr); next.IsValid() {
 			c.cfg.logf("no answer from %v: the next handshake goes to %v", d.addr, next)

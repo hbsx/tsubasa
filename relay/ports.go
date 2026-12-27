@@ -72,6 +72,13 @@ func CanListen(addr string) error {
 	if err != nil {
 		return err
 	}
+	if _, raw, _ := net.SplitHostPort(addr); strings.Contains(raw, ",") {
+		ps, e := discretePorts(raw)
+		if e != nil {
+			return e
+		}
+		first, ranged = ps[0], true
+	}
 	if ranged {
 		addr = net.JoinHostPort(host, strconv.Itoa(first))
 	}
@@ -79,7 +86,23 @@ func CanListen(addr string) error {
 	return err
 }
 
-// ListenPorts listens as ListenUDP does, on one port or on a range of them
+func discretePorts(raw string) ([]int, error) {
+	parts := strings.Split(raw, ",")
+	if len(parts) < 2 || len(parts) > frame.MaxPorts {
+		return nil, fmt.Errorf("invalid UDP port count")
+	}
+	var result []int
+	for _, s := range parts {
+		p, err := strconv.ParseUint(s, 10, 16)
+		if err != nil || p == 0 || slices.Contains(result, int(p)) {
+			return nil, fmt.Errorf("invalid or duplicate UDP port %q", s)
+		}
+		result = append(result, int(p))
+	}
+	return result, nil
+}
+
+// ListenPorts listens as ListenUDP does, on one port, a comma list or a range
 // given as HOST:FIRST-LAST; and where HOST leaves the address open, at each
 // address localAddresses names besides. A range, or several addresses, is
 // one wire to a server: see PortSet.
@@ -89,18 +112,30 @@ func ListenPorts(addr string, reusePort bool) (packetWire, error) {
 		return nil, err
 	}
 	own := localAddresses(host)
-	if !ranged {
+	var ports []int
+	_, raw, _ := net.SplitHostPort(addr)
+	if strings.Contains(raw, ",") {
+		ports, err = discretePorts(raw)
+		if err != nil {
+			return nil, err
+		}
+	} else if !ranged {
 		_, port, _ := net.SplitHostPort(addr)
 		if a, _ = net.LookupPort("udp", port); a == 0 || len(own) == 0 {
 			return ListenUDP(addr, reusePort) // any port, or the one socket: nothing to keep together
 		}
 		b = a
 	}
-	if (1+len(own))*(b-a+1) > maxSocks {
+	if ports == nil {
+		for p := a; p <= b; p++ {
+			ports = append(ports, p)
+		}
+	}
+	if (1+len(own))*len(ports) > maxSocks {
 		own = nil // more than a set counts: the open sockets alone, as it was
 	}
 	set := &PortSet{via: make(map[netip.AddrPort]portVia), own: len(own)}
-	for p := a; p <= b; p++ {
+	for _, p := range ports {
 		port := strconv.Itoa(p)
 		c, err := ListenUDP(net.JoinHostPort(host, port), reusePort)
 		if err != nil {
