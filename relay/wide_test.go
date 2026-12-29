@@ -12,6 +12,9 @@ func TestWide(t *testing.T) {
 		for i := 1; i < 64; i++ {
 			s += fmt.Sprintf(",%d", 10000+875*i)
 		}
+		if len(PortsAt(s)) != 64 {
+			t.Fatal("discrete ports")
+		}
 		if err := CanListen(s); err != nil {
 			t.Fatal(err)
 		}
